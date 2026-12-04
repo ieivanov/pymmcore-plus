@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from math import prod
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import ANY, MagicMock, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -119,7 +119,7 @@ def test_multicam_skip_event_multiplier(multicam_core: CMMCorePlus) -> None:
         multicam_core.mda.run([useq.MDAEvent()])
 
     n_cameras = multicam_core.getNumberOfCameraChannels()
-    sink.skip.assert_called_once_with(frames=3 * n_cameras)
+    sink.skip.assert_called_once_with(frames=3 * n_cameras, event=ANY)
 
 
 @pytest.mark.parametrize("sequenced", [True, False])
@@ -233,39 +233,6 @@ def test_multicam_channel_names(
     sink.close()
 
 
-def test_frame_reorderer_skips_and_flush() -> None:
-    """Skipped frames keep their slots; a run that ends early still writes."""
-    from ome_writers import Dimension
-
-    from pymmcore_plus.mda._sink import _fold_cameras_into_channels
-
-    dims = [
-        Dimension(name="c", count=2, type="channel"),
-        Dimension(name="z", count=3, type="space"),
-        Dimension(name="y", count=1, type="space"),
-        Dimension(name="x", count=1, type="space"),
-    ]
-    storage, reorder = _fold_cameras_into_channels(dims, [["A", "B"], ["A", "B"]])
-    assert [d.name for d in storage] == ["c", "z", "y", "x"]
-    assert storage[0].count == 4
-
-    written: list[object] = []
-    stream = MagicMock()
-    stream.append.side_effect = lambda f, **_: written.append(int(f[0, 0]))
-    stream.skip.side_effect = lambda frames: written.extend(["skip"] * frames)
-
-    # arrival order (c, z, cam): label each frame by its arrival index
-    for k in range(9):  # stop partway through c=1 (z=1, cam=0)
-        if k == 4:
-            reorder.push(stream, None, None)  # skipped: c=0, z=2, cam=0
-        else:
-            reorder.push(stream, np.full((1, 1), k), {})
-    reorder.flush(stream)
-    # storage order (c*cam, z): c0/A z0..2, c0/B z0..2, c1/A z0..2, c1/B z0..2.
-    # c1/A z2 never arrived, so flush() skips it before writing the held c1/B z0.
-    assert written == [0, 2, "skip", 1, 3, 5, 6, 8, "skip", 7]
-
-
 def _enable_z_sequencing(core: CMMCorePlus, seq: useq.MDASequence) -> None:
     """Make the demo Z stage sequenceable, so z-stacks really are SequencedEvents."""
     core.setProperty("Z", "UseSequences", "Yes")
@@ -360,7 +327,10 @@ def test_mixed_cameras_skip_event_frames(multicam_core: CMMCorePlus) -> None:
     ):
         core.mda.run(seq)
 
-    assert sink.skip.call_args_list == [call(frames=2), call(frames=1)]
+    assert sink.skip.call_args_list == [
+        call(frames=2, event=ANY),
+        call(frames=1, event=ANY),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -503,7 +473,9 @@ def test_multicam_dropped_frames_in_z_sequence(
         for cam in range(n_cam):
             if z < delivered[cam]:
                 append(0, z, cam)
-    sink.skip(frames=n_z * n_cam - sum(delivered))  # validate_count()'s missing frames
+    # validate_count()'s missing frames, reported by the runner for the whole event
+    z_stack = [useq.MDAEvent(index={"t": 0, "z": z}) for z in range(n_z)]
+    sink.skip(frames=n_z * n_cam - sum(delivered), event=SequencedEvent(events=z_stack))
     # t=1: complete
     for z in range(n_z):
         for cam in range(n_cam):

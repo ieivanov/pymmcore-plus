@@ -557,7 +557,10 @@ class MDARunner:
             except SkipEvent as exc:
                 logger.info("%s", exc)
                 if _skip is not None and exc.num_frames > 0:
-                    _skip(frames=exc.num_frames * self._frames_per_event(event))
+                    _skip(
+                        frames=exc.num_frames * self._frames_per_event(event),
+                        event=event,
+                    )
                 teardown_event(event)
             else:
                 try:
@@ -570,7 +573,7 @@ class MDARunner:
                     for payload in self._iter_exec_output(output):
                         if isinstance(payload, int):
                             if _skip is not None:
-                                _skip(frames=payload)
+                                _skip(frames=payload, event=event)
                             continue
                         img, sub_event, meta = payload
                         sub_event.metadata.pop("runner_t0", None)

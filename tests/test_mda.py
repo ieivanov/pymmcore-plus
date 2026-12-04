@@ -5,7 +5,7 @@ import weakref
 from contextlib import nullcontext
 from queue import Queue
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
 import useq
@@ -919,7 +919,7 @@ def test_skip_event_from_setup(core: CMMCorePlus) -> None:
     # exec_event should have been called for events 0 and 2, but not 1
     assert exec_mock.call_count == 2
     assert sink.append.call_count == 2
-    sink.skip.assert_called_once_with(frames=1)
+    sink.skip.assert_called_once_with(frames=1, event=ANY)
 
 
 def test_skip_event_multi_frame(core: CMMCorePlus) -> None:
@@ -942,7 +942,7 @@ def test_skip_event_multi_frame(core: CMMCorePlus) -> None:
     ):
         core.mda.run([MDAEvent()])
 
-    sink.skip.assert_called_once_with(frames=5)
+    sink.skip.assert_called_once_with(frames=5, event=ANY)
     sink.append.assert_not_called()
 
 
@@ -969,7 +969,7 @@ def test_none_payload_calls_skip(core: CMMCorePlus) -> None:
         core.mda.run([MDAEvent()])
 
     assert sink.append.call_count == 2
-    sink.skip.assert_called_once_with(frames=1)
+    sink.skip.assert_called_once_with(frames=1, event=ANY)
 
 
 def test_skip_event_teardown_still_called(core: CMMCorePlus) -> None:

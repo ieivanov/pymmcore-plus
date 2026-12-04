@@ -7,6 +7,7 @@ from ome_writers import (
     Channel,
     Dimension,
     create_stream,
+    useq_frame_index,
     useq_to_acquisition_settings,
 )
 from pydantic import BaseModel
@@ -16,7 +17,7 @@ from pymmcore_plus.core._constants import Keyword
 from pymmcore_plus.mda._generator_sequence import GeneratorMDASequence
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
     import numpy as np
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
 class SinkProtocol(Protocol):
     def setup(self, sequence: MDASequence, meta: SummaryMetaV1 | None) -> None: ...
     def append(self, img: np.ndarray, event: MDAEvent, meta: FrameMetaV1) -> None: ...
-    def skip(self, *, frames: int = 1) -> None: ...
+    def skip(self, *, frames: int = 1, event: MDAEvent | None = None) -> None: ...
     def close(self) -> None: ...
     def get_view(self) -> SinkView | None: ...
 
@@ -51,8 +52,15 @@ class OmeWritersSink(SinkProtocol):
         self._dimension_overrides = dimension_overrides or {}
         self._stream: OMEStream | None = None
         self._summary_meta: SummaryMetaV1 | None = None
-        # set for multi-camera runs: puts frames into the folded channel order
-        self._reorder: _FrameReorderer | None = None
+        # stream index of a frame, from its event and camera index; set when the
+        # sequence maps onto the stream's dimensions (frames are then written by
+        # index, in whatever order they arrive)
+        self._frame_index: Callable[[Mapping[str, int], int], dict[str, int]] | None = (
+            None
+        )
+        # camera names of each channel's frames, keyed by (group, config); None: no
+        # channels
+        self._cameras: dict[tuple[str, str] | None, list[str]] = {}
 
     @classmethod
     def from_output(
@@ -91,6 +99,7 @@ class OmeWritersSink(SinkProtocol):
         pixel_size_um = info["pixel_size_um"]
 
         useq_settings: Mapping
+        mapped = False  # whether the sequence's own axes map onto the stream
         if isinstance(sequence, GeneratorMDASequence):
             useq_settings = _unbounded_3d_settings(width, height, pixel_size_um)
         else:
@@ -101,6 +110,7 @@ class OmeWritersSink(SinkProtocol):
                     image_height=height,
                     pixel_size_um=pixel_size_um,
                 )
+                mapped = True
             except NotImplementedError as e:
                 logger.warning(
                     "Could not convert MDASequence to AcquisitionSettings: %s. "
@@ -120,13 +130,25 @@ class OmeWritersSink(SinkProtocol):
         # multi-camera: every event yields one frame per camera channel. OME allows
         # at most 5 non-position axes (t, c, z, y, x), so instead of a separate camera
         # axis the cameras are folded into the channel axis.
-        self._reorder = None
         cameras = cameras_per_channel(sequence, meta)
+        keys: list[tuple[str, str] | None] = [
+            (ch.group, ch.config) for ch in sequence.channels
+        ] or [None]
+        self._cameras = dict(zip(keys, cameras, strict=True))
+        has_channel_axis = _channel_axis(list(useq_settings["dimensions"])) is not None
         if any(len(cams) > 1 for cams in cameras):
-            dims, self._reorder = _fold_cameras_into_channels(
+            dims = _fold_cameras_into_channels(
                 list(useq_settings["dimensions"]), cameras
             )
             useq_settings = {**useq_settings, "dimensions": dims}
+
+        # Write frames by index when the sequence maps onto the stream: they can then
+        # arrive in any order (a Multi Camera's camera-innermost frames) and frames
+        # that never arrive leave only their own slots empty. Otherwise (unbounded
+        # fallback), frames arrive in storage order and are appended in turn.
+        self._frame_index = None
+        if mapped:
+            self._frame_index = _frame_index(sequence, cameras, has_channel_axis)
 
         new_settings = {
             **self._settings.model_dump(),
@@ -140,24 +162,33 @@ class OmeWritersSink(SinkProtocol):
 
     def append(self, img: np.ndarray, event: MDAEvent, meta: FrameMetaV1) -> None:
         frame_meta = _frame_meta_to_ome(meta)
-        if self._reorder is not None:
-            cam = event.index.get("cam")
-            self._reorder.push(self._stream, img, frame_meta, cam=cam)  # type: ignore[arg-type]
+        if self._frame_index is not None:
+            index = self._frame_index(event.index, event.index.get("cam", 0))
+            self._stream.append(img, frame_metadata=frame_meta, index=index)  # type: ignore[union-attr]
         else:
             self._stream.append(img, frame_metadata=frame_meta)  # type: ignore[union-attr]
 
-    def skip(self, *, frames: int = 1) -> None:
-        if self._reorder is not None:
-            for _ in range(frames):
-                self._reorder.push(self._stream, None, None)  # type: ignore[arg-type]
-        else:
+    def skip(self, *, frames: int = 1, event: MDAEvent | None = None) -> None:
+        """Skip `event`'s frames that were not appended, or the next `frames`.
+
+        With an `event` (a single event, or a sequenced one), every frame it would
+        have produced -- one per camera of its channel -- that was not appended is
+        skipped: all of them for an event that was skipped, the missing ones for an
+        event that delivered only some.
+        """
+        if self._frame_index is None or event is None:
             self._stream.skip(frames=frames)  # type: ignore[union-attr]
+            return
+        for sub_event in getattr(event, "events", None) or (event,):
+            ch = sub_event.channel
+            cams = self._cameras.get((ch.group, ch.config) if ch else None, [""])
+            for cam in range(len(cams)):
+                index = self._frame_index(sub_event.index, cam)
+                self._stream.skip(index=index, ignore_written=True)  # type: ignore[union-attr]
 
     def close(self) -> None:
         if self._stream is not None:
-            if self._reorder is not None:
-                self._reorder.flush(self._stream)
-            self._stream.close()
+            self._stream.close()  # writes frames still held, leaving the gaps empty
 
     def get_view(self) -> SinkView | None:
         if self._stream is None:
@@ -282,23 +313,9 @@ def cameras_per_channel(sequence: MDASequence, meta: SummaryMetaV1) -> list[list
     return [_names(cam or current) for cam in cameras]
 
 
-def _fold_cameras_into_channels(
-    dims: list[Dimension], channel_cameras: list[list[str]]
-) -> tuple[list[Dimension], _FrameReorderer]:
-    """Fold the per-event camera axis of a multi-camera run into the channel axis.
-
-    Frames arrive in the order of `dims`, each event yielding one frame per camera
-    of its channel (`channel_cameras`, see `cameras_per_channel`), camera innermost.
-    They are stored with a single channel axis holding one entry per camera of
-    each channel: named `<channel>-<camera>` as Micro-Manager names them, or just
-    `<channel>` for a single-camera channel. It replaces the original channel axis
-    -- or, without channels, is a new one named after the cameras, placed before
-    the first spatial index axis (z), as OME requires. Returns the storage
-    dimensions and the reorderer that maps arrival order to storage order.
-    """
-    *index_dims, y_dim, x_dim = dims
-
-    c_idx = next(
+def _channel_axis(index_dims: list[Dimension]) -> int | None:
+    """Position of the channel axis among `index_dims`, if there is one."""
+    return next(
         (
             i
             for i, d in enumerate(index_dims)
@@ -306,6 +323,23 @@ def _fold_cameras_into_channels(
         ),
         None,
     )
+
+
+def _fold_cameras_into_channels(
+    dims: list[Dimension], channel_cameras: list[list[str]]
+) -> list[Dimension]:
+    """Fold the per-event camera axis of a multi-camera run into the channel axis.
+
+    Each event yields one frame per camera of its channel (`channel_cameras`, see
+    `cameras_per_channel`). They are stored with a single channel axis holding one
+    entry per camera of each channel: named `<channel>-<camera>` as Micro-Manager
+    names them, or just `<channel>` for a single-camera channel. It replaces the
+    original channel axis -- or, without channels, is a new one named after the
+    cameras, placed before the first spatial index axis (z), as OME requires.
+    """
+    *index_dims, y_dim, x_dim = dims
+
+    c_idx = _channel_axis(index_dims)
     if c_idx is not None:
         c_dim = index_dims[c_idx]
         coords: list[Any] = [None] * (c_dim.count or 1)
@@ -322,7 +356,6 @@ def _fold_cameras_into_channels(
                 "coords": [Channel(name=n) for e in entries for n in e],
             }
         )
-        insert_at = c_idx
         storage = [*index_dims[:c_idx], folded, *index_dims[c_idx + 1 :]]
     else:
         # no channel axis: a sequence without channels, or one whose channels
@@ -343,102 +376,33 @@ def _fold_cameras_into_channels(
             (i for i, d in enumerate(index_dims) if d.type == "space"), len(index_dims)
         )
         storage = [*index_dims[:insert_at], folded, *index_dims[insert_at:]]
+    return [*storage, y_dim, x_dim]
 
+
+def _frame_index(
+    sequence: MDASequence, channel_cameras: list[list[str]], has_channel_axis: bool
+) -> Callable[[Mapping[str, int], int], dict[str, int]]:
+    """Return a function giving the stream index of an event's frame from a camera.
+
+    The stream's dimensions are those of `useq_to_acquisition_settings(sequence)`,
+    with the cameras folded into the channel axis (`_fold_cameras_into_channels`):
+    the frame of camera `cam` of channel `c` is at channel `offsets[c] + cam`, where
+    `offsets[c]` is the number of cameras of the channels before it.
+    """
+    to_index = useq_frame_index(sequence)
     n_cams = [len(cams) for cams in channel_cameras]
     offsets = [sum(n_cams[:i]) for i in range(len(n_cams))]
-    counts = [d.count for d in index_dims]
-    storage_counts = [d.count for d in storage]
+    fold = any(n > 1 for n in n_cams)
 
-    def storage_indices() -> Iterator[tuple[int, int]]:
-        """Yield the storage index and camera of each frame, in arrival order."""
-        idx = [0] * len(index_dims)
-        while True:
-            c = idx[c_idx] if c_idx is not None else 0
-            for cam in range(n_cams[c]):
-                if c_idx is not None:
-                    new = [*idx[:c_idx], offsets[c] + cam, *idx[c_idx + 1 :]]
-                else:
-                    new = [*idx[:insert_at], cam, *idx[insert_at:]]
-                yield _ravel(new, storage_counts), cam
-            # next event: advance the index, last dimension fastest
-            for i in reversed(range(len(idx))):
-                idx[i] += 1
-                if i == 0 or idx[i] < counts[i]:  # type: ignore[operator]
-                    break
-                idx[i] = 0
+    def frame_index(event_index: Mapping[str, int], cam: int) -> dict[str, int]:
+        index = to_index({k: v for k, v in event_index.items() if k != "cam"})
+        if has_channel_axis:
+            index["c"] = offsets[index.get("c", 0)] + cam
+        elif fold:
+            index["c"] = cam
+        return index
 
-    return [*storage, y_dim, x_dim], _FrameReorderer(storage_indices())
-
-
-def _ravel(coords: list[int], counts: list[int | None]) -> int:
-    """Ravel C-order coordinates. Only the first count may be None (unbounded)."""
-    k = 0
-    for c, count in zip(coords, counts, strict=True):
-        k = k * count + c if count is not None else c
-    return k
-
-
-class _FrameReorderer:
-    """Write frames that arrive in one order to a stream that expects another.
-
-    ome-writers streams are written sequentially, in storage order. A frame that
-    arrives ahead of its storage turn is held until every frame before it has been
-    written (or skipped); with cameras folded into channels, that is the later
-    cameras' share of each z-stack.
-
-    When a camera of a sequenced event delivers fewer frames than the others, its
-    missing frames are the last ones, but the engine emits the others' remaining
-    frames back to back and reports the missing ones only at the end. A frame whose
-    camera does not match the slot it would fill therefore marks that slot as
-    missing and moves on, and as many of the trailing skips are dropped.
-    """
-
-    def __init__(self, storage_indices: Iterator[tuple[int, int]]) -> None:
-        # (storage index, camera) of each frame, in arrival order
-        self._storage_indices = storage_indices
-        self._next_storage = 0
-        # storage index -> (frame, metadata), or None for a skipped frame
-        self._pending: dict[int, tuple[np.ndarray, dict] | None] = {}
-        # slots already marked missing, whose skips are still to arrive
-        self._skips_owed = 0
-
-    def push(
-        self,
-        stream: OMEStream,
-        frame: np.ndarray | None,
-        frame_meta: dict | None,
-        cam: int | None = None,
-    ) -> None:
-        """Accept the next frame in arrival order (`frame=None` skips it).
-
-        `cam` is the frame's camera index, if known; see the class docstring.
-        """
-        if frame is None and self._skips_owed:
-            self._skips_owed -= 1  # this slot was already marked missing
-            return
-        idx, slot_cam = next(self._storage_indices)
-        while frame is not None and cam is not None and cam != slot_cam:
-            self._pending[idx] = None  # this camera's frame is missing
-            self._skips_owed += 1
-            idx, slot_cam = next(self._storage_indices)
-        self._pending[idx] = None if frame is None else (frame, frame_meta or {})
-        while self._next_storage in self._pending:
-            self._write(stream, self._pending.pop(self._next_storage))
-
-    def flush(self, stream: OMEStream) -> None:
-        """Write what is still held (a run that ended early), skipping the gaps."""
-        for idx in sorted(self._pending):
-            if idx > self._next_storage:
-                stream.skip(frames=idx - self._next_storage)
-                self._next_storage = idx
-            self._write(stream, self._pending.pop(idx))
-
-    def _write(self, stream: OMEStream, item: tuple[np.ndarray, dict] | None) -> None:
-        if item is None:
-            stream.skip(frames=1)
-        else:
-            stream.append(item[0], frame_metadata=item[1])
-        self._next_storage += 1
+    return frame_index
 
 
 def _frame_meta_to_ome(meta: FrameMetaV1) -> dict:

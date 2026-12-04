@@ -29,7 +29,8 @@ repos:
         files: "^src/"
         additional_dependencies:
           - pymmcore >=11.6.0.73.0
-          - ome-writers >=0.3.2
+          # prototype: the ome-writers draft PR (feat/indexed-append); revert on release
+          - ome-writers @ git+https://github.com/ieivanov/ome-writers@ee2c3bdc778e47c2f943cf0577809d94d4d55ec3
           - useq-schema >= 0.9.0
           - psygnal
           - typer
